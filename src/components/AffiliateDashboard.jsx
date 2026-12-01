@@ -69,7 +69,7 @@ import { AFFILIATES_DATA } from '../data/affiliatesData';
 import { supabase } from '../lib/supabaseClient';
 import { sendAffiliateWelcomeEmail, sendCourseRegistrationEmail } from '../lib/emailService';
 import { optimizeImage, uploadAffiliateImageToStorage, uploadPaymentProofToStorage, formatBytes } from '../lib/imageOptimizer';
-import { submitPaymentRecord } from '../lib/treasurySync';
+import { submitPaymentRecord, fetchLivePayments } from '../lib/treasurySync';
 import { fetchLiveEvents } from '../lib/eventsCoursesSync';
 import { fetchAffiliateBranches, saveAffiliateBranches } from '../lib/branchesSync';
 import { PasswordManagementModal } from './PasswordManagementModal';
@@ -854,7 +854,8 @@ export function AffiliateDashboard({
   const [activeTab, setActiveTab] = useState(() => initialActiveTab || 'overview');
   const [paymentStep, setPaymentStep] = useState('select');
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('pago-movil');
-  const [selectedPaymentPeriod, setSelectedPaymentPeriod] = useState('nov-2026');
+  const [selectedPaymentPeriod, setSelectedPaymentPeriod] = useState('dic-2026');
+  const [memberPayments, setMemberPayments] = useState([]);
   const [selectedIssuingBank, setSelectedIssuingBank] = useState('Banco Provincial');
   const [paymentRefInput, setPaymentRefInput] = useState('');
   const [paymentProofOptimized, setPaymentProofOptimized] = useState(null);
@@ -964,6 +965,23 @@ export function AffiliateDashboard({
       });
     }
 
+    // Sincronización en segundo plano de pagos reales del agremiado desde Tesorería
+    const loadMyPayments = () => {
+      const code = (activeUser.codigo_afiliado || activeUser.id || '').toLowerCase().trim();
+      const email = (activeUser.email || '').toLowerCase().trim();
+      fetchLivePayments().then((allPayments) => {
+        if (!Array.isArray(allPayments)) return;
+        const mine = allPayments.filter(p =>
+          (code && (p.codigo_afiliado || '').toLowerCase().trim() === code) ||
+          (email && (p.email || '').toLowerCase().trim() === email)
+        );
+        setMemberPayments(mine);
+      }).catch(() => {});
+    };
+    loadMyPayments();
+    window.addEventListener('cgem_payments_updated', loadMyPayments);
+    window.addEventListener('cgm_treasury_updated', loadMyPayments);
+
     // Sincronización en segundo plano con Supabase para recuperar fotos reales
     if (supabase && activeUser.id && activeUser.id !== 'CGM-2026-001') {
       supabase
@@ -1015,6 +1033,11 @@ export function AffiliateDashboard({
         })
         .catch(err => console.warn('Supabase sync background notice:', err));
     }
+
+    return () => {
+      window.removeEventListener('cgem_payments_updated', loadMyPayments);
+      window.removeEventListener('cgm_treasury_updated', loadMyPayments);
+    };
   }, [activeUser?.id, activeUser?.restaurantName]);
 
   const [businessSaveSuccess, setBusinessSaveSuccess] = useState(false);
@@ -2247,12 +2270,12 @@ export function AffiliateDashboard({
         'nov-2026': { label: 'Noviembre 2026', months: 1 },
         'dic-2026': { label: 'Diciembre 2026', months: 1 },
         'ene-2027': { label: 'Enero 2027', months: 1 },
-        'trimestre': { label: 'Trimestre (Nov 2026 - Ene 2027)', months: 3 },
+        'trimestre': { label: 'Trimestre (Dic 2026 - Feb 2027)', months: 3 },
         'semestre': { label: 'Semestre (6 Meses)', months: 6 },
         'anualidad': { label: 'Anualidad Completa (12 Meses)', months: 12 }
       };
 
-      const periodConfig = periodConfigMap[selectedPaymentPeriod] || { label: 'Noviembre 2026', months: 1 };
+      const periodConfig = periodConfigMap[selectedPaymentPeriod] || { label: 'Diciembre 2026', months: 1 };
       const calculatedUsd = parsedDues * periodConfig.months;
       const calculatedBs = parseFloat((calculatedUsd * rate).toFixed(2));
 
@@ -5635,11 +5658,36 @@ export function AffiliateDashboard({
         const baseMonthlyDues = parseFloat(String(activeUser?.monthlyDues || '10').replace(/[^0-9.]/g, '')) || 10.00;
         const currentRate = bcvRate || 911.62;
 
+        // Evaluar estado real desde Tesorería para Noviembre y Diciembre 2026
+        const isNovPaid = memberPayments.some(p =>
+          (p.estado || '').toLowerCase() === 'conciliado' &&
+          (`${p.periodo_mes || ''} ${p.concepto || ''}`).toLowerCase().includes('noviembre')
+        );
+        const isDecPaid = memberPayments.some(p =>
+          (p.estado || '').toLowerCase() === 'conciliado' &&
+          (`${p.periodo_mes || ''} ${p.concepto || ''}`).toLowerCase().includes('diciembre')
+        );
+        const decPendingPayment = memberPayments.find(p =>
+          (p.estado || '').toLowerCase() === 'pendiente' &&
+          (`${p.periodo_mes || ''} ${p.concepto || ''}`).toLowerCase().includes('diciembre')
+        );
+        const novPendingPayment = !isNovPaid && memberPayments.find(p =>
+          (p.estado || '').toLowerCase() === 'pendiente' &&
+          (`${p.periodo_mes || ''} ${p.concepto || ''}`).toLowerCase().includes('noviembre')
+        );
+
+        const currentOwedLabel = !isNovPaid
+          ? 'Noviembre 2026'
+          : (!isDecPaid ? 'Diciembre 2026' : 'Enero 2027 (Al Día)');
+        const vencimientoFecha = !isNovPaid
+          ? '30 de Noviembre de 2026'
+          : (!isDecPaid ? '31 de Diciembre de 2026' : '31 de Enero de 2027');
+
         const periodOptions = [
-          { id: 'nov-2026', label: 'Noviembre 2026', badge: 'Mes Actual Adeudado', months: 1, isOwed: true },
-          { id: 'dic-2026', label: 'Diciembre 2026', badge: 'Mes Siguiente / Adelanto', months: 1, isOwed: false },
-          { id: 'ene-2027', label: 'Enero 2027', badge: 'Mes Anticipado', months: 1, isOwed: false },
-          { id: 'trimestre', label: 'Trimestre (Nov 2026 - Ene 2027)', badge: '3 Meses (Nov + Dic + Ene)', months: 3, isOwed: false },
+          ...(!isNovPaid ? [{ id: 'nov-2026', label: 'Noviembre 2026', badge: 'Mes Adeudado', months: 1, isOwed: true }] : []),
+          { id: 'dic-2026', label: 'Diciembre 2026', badge: isNovPaid && !isDecPaid ? 'Mes Actual Adeudado' : 'Mes Siguiente / Adelanto', months: 1, isOwed: isNovPaid && !isDecPaid },
+          { id: 'ene-2027', label: 'Enero 2027', badge: isDecPaid ? 'Mes Siguiente' : 'Mes Anticipado', months: 1, isOwed: isDecPaid },
+          { id: 'trimestre', label: 'Trimestre (Dic 2026 - Feb 2027)', badge: '3 Meses (Dic + Ene + Feb)', months: 3, isOwed: false },
           { id: 'semestre', label: 'Semestre (6 Meses)', badge: '6 Meses Adelanto', months: 6, isOwed: false },
           { id: 'anualidad', label: 'Anualidad Completa (12 Meses)', badge: '1 Año Completo', months: 12, isOwed: false }
         ];
@@ -5648,9 +5696,6 @@ export function AffiliateDashboard({
         const selectedAmountUsd = baseMonthlyDues * selectedPeriodConfig.months;
         const selectedAmountBs = selectedAmountUsd * currentRate;
         const baseMonthlyBs = baseMonthlyDues * currentRate;
-
-        // Vencimiento estimado
-        const vencimientoFecha = "30 de Noviembre de 2026";
 
         return (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -5665,9 +5710,15 @@ export function AffiliateDashboard({
                   <span className="text-[11px] font-extrabold uppercase tracking-wider text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200">
                     Estado de Cuenta Gremial
                   </span>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 bg-amber-100 px-2.5 py-0.5 rounded-full border border-amber-300">
-                    <Clock className="w-3 h-3 text-amber-700" />
-                    <span>Período Activo</span>
+                  <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                    isDecPaid
+                      ? 'text-emerald-900 bg-emerald-100 border-emerald-300'
+                      : decPendingPayment
+                        ? 'text-amber-900 bg-amber-100 border-amber-300'
+                        : 'text-amber-900 bg-amber-100 border-amber-300'
+                  }`}>
+                    <Clock className="w-3 h-3" />
+                    <span>{isDecPaid ? 'Al Día (Dic Pagado)' : (decPendingPayment ? 'Dic en Revisión' : 'Período Activo')}</span>
                   </span>
                 </div>
 
@@ -5678,15 +5729,45 @@ export function AffiliateDashboard({
                   Aporte gremial que respalda la certificación de calidad, campañas publicitarias de Mérida y la guía web internacional.
                 </p>
 
+                {/* Aviso de Mes Noviembre Pagado / Diciembre en Revisión */}
+                {isNovPaid && (
+                  <div className="mt-4 p-3 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between text-xs">
+                    <span className="font-bold text-emerald-900 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      Noviembre 2026
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold uppercase tracking-wider">
+                      PAGADO
+                    </span>
+                  </div>
+                )}
+
+                {decPendingPayment && (
+                  <div className="mt-2.5 p-3 rounded-2xl bg-amber-50 border border-amber-300 text-xs space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-amber-950 flex items-center gap-1.5">
+                        <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                        Diciembre 2026 ({decPendingPayment.numero_recibo})
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-extrabold uppercase tracking-wider">
+                        EN REVISIÓN
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-amber-800">
+                      Comprobante Ref: <strong>{decPendingPayment.referencia || 'N/A'}</strong> recibido por Tesorería. Pendiente de conciliación.
+                    </p>
+                  </div>
+                )}
+
                 {/* Recuadro de Deuda al Vencimiento */}
                 <div className="my-5 p-5 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-800 to-amber-950 text-white shadow-lg space-y-3">
                   <div className="flex items-center justify-between text-xs text-slate-300">
                     <span className="flex items-center gap-1.5 font-medium">
                       <Calendar className="w-4 h-4 text-amber-400" />
-                      Mes Adeudado:
+                      {decPendingPayment ? 'Período en Revisión:' : (isDecPaid ? 'Próximo Período:' : 'Mes por Pagar:')}
                     </span>
                     <strong className="text-amber-300 font-bold uppercase tracking-wider text-[11px]">
-                      Noviembre 2026
+                      {currentOwedLabel}
                     </strong>
                   </div>
 
@@ -5851,7 +5932,7 @@ export function AffiliateDashboard({
                           Período o Mes a Pagar *
                         </span>
                         <span className="text-[10px] text-amber-800 font-semibold bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                          Mes Adeudado: Noviembre 2026
+                          {decPendingPayment ? 'Diciembre 2026 en Revisión' : `Mes por Pagar: ${currentOwedLabel}`}
                         </span>
                       </label>
 
